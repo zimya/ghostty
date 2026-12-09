@@ -2407,6 +2407,19 @@ fn clearPromptForRedraw(
     }
 }
 
+/// Count how many rows above the cursor belong to the current OSC 133 prompt.
+/// Returns 0 when the cursor is on command output, on the alternate screen,
+/// or on the first line of the prompt.
+pub fn promptRowsAboveCursor(self: *const Screen) u16 {
+    const start = self.promptRedrawStart(.true) orelse return 0;
+    var count: u16 = 0;
+    var it = start.rowIterator(.right_down, self.cursor.page_pin.*);
+    while (it.next()) |_| {
+        count +|= 1;
+    }
+    return count -| 1;
+}
+
 /// Set a style attribute for the current cursor.
 ///
 /// If the style can't be set due to any internal errors (memory-related),

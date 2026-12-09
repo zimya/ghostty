@@ -99,6 +99,11 @@ class AppDelegate: NSObject,
     /// The dock menu
     private var dockMenu: NSMenu = NSMenu()
 
+    /// True once Ghostty has committed to app-wide termination (`Cmd+Q` / logout / shutdown).
+    /// Used to distinguish app exit (preserve `zmx` sessions) from user-initiated
+    /// pane/tab/window closes (kill `zmx` sessions).
+    private(set) var isTerminatingApp: Bool = false
+
     /// This is only true before application has become active.
     private var applicationHasBecomeActive: Bool = false
 
@@ -414,11 +419,15 @@ class AppDelegate: NSObject,
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let windows = NSApplication.shared.windows
-        if windows.isEmpty { return .terminateNow }
+        if windows.isEmpty {
+            isTerminatingApp = true
+            return .terminateNow
+        }
 
         // If we've already accepted to install an update, then we don't need to
         // confirm quit. The user is already expecting the update to happen.
         if updateController.shouldTerminateWithoutWarning {
+            isTerminatingApp = true
             return .terminateNow
         }
 
@@ -432,6 +441,7 @@ class AppDelegate: NSObject,
             if let why = event.attributeDescriptor(forKeyword: keyword) {
                 switch why.typeCodeValue {
                 case kAEShutDown, kAERestart, kAEReallyLogOut:
+                    isTerminatingApp = true
                     return .terminateNow
 
                 default:
@@ -441,12 +451,17 @@ class AppDelegate: NSObject,
         }
 
         // If our app says we don't need to confirm, we can exit now.
-        if !ghostty.needsConfirmQuit { return .terminateNow }
+        if !needsConfirmQuitForTermination() {
+            isTerminatingApp = true
+            return .terminateNow
+        }
 
         return terminate()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        isTerminatingApp = true
+
         // We have no notifications we want to persist after death,
         // so remove them all now. In the future we may want to be
         // more selective and only remove surface-targeted notifications.
@@ -839,14 +854,20 @@ class AppDelegate: NSObject,
         // Update the config we need to store
         self.derivedConfig = DerivedConfig(config)
 
-        // Depending on the "window-save-state" setting we have to set the NSQuitAlwaysKeepsWindows
-        // configuration. This is the only way to carefully control whether macOS invokes the
-        // state restoration system.
-        switch config.windowSaveState {
+        // Depending on the "window-save-state" setting (and zmx-persistence override)
+        // we have to set the NSQuitAlwaysKeepsWindows configuration. This is the only
+        // way to carefully control whether macOS invokes the state restoration system.
+        switch config.effectiveWindowSaveState {
         case "never": UserDefaults.ghostty.setValue(false, forKey: "NSQuitAlwaysKeepsWindows")
         case "always": UserDefaults.ghostty.setValue(true, forKey: "NSQuitAlwaysKeepsWindows")
         case "default": fallthrough
         default: UserDefaults.ghostty.removeObject(forKey: "NSQuitAlwaysKeepsWindows")
+        }
+
+        if config.zmxPersistence {
+            DispatchQueue.global(qos: .userInitiated).async {
+                ZmxHostClient.shared.ensureHostRunning()
+            }
         }
 
         // Sync our auto-update settings. If SUEnableAutomaticChecks (in our Info.plist) is
@@ -959,7 +980,7 @@ class AppDelegate: NSObject,
     }
 
     func application(_ app: NSApplication, willEncodeRestorableState coder: NSCoder) {
-        guard ghostty.config.windowSaveState != "never" else { return }
+        guard ghostty.config.effectiveWindowSaveState != "never" else { return }
 
         // Encode our quick terminal state if we have it.
         switch quickTerminalControllerState {
@@ -979,7 +1000,7 @@ class AppDelegate: NSObject,
         Self.logger.debug("application will restore window state")
 
         // Decode our quick terminal state.
-        if ghostty.config.windowSaveState != "never",
+        if ghostty.config.effectiveWindowSaveState != "never",
             let state = QuickTerminalRestorableState(coder: coder) {
             quickTerminalControllerState = .pendingRestore(state)
         }
@@ -1407,12 +1428,31 @@ extension AppDelegate: NSMenuItemValidation {
 // MARK: - Termination Flow
 
 extension AppDelegate {
+    private func needsConfirmQuitForTermination() -> Bool {
+        guard ghostty.needsConfirmQuit else { return false }
+        guard ghostty.config.zmxPersistence else { return true }
+
+        // Surfaces managed by `zmx` survive `Cmd+Q` in the detached LaunchAgent host,
+        // so only confirm if there is an unmanaged surface with a live process.
+        return NSApplication.shared.windows
+            .compactMap { $0.windowController as? BaseTerminalController }
+            .contains { controller in
+                controller.surfaceTree.contains { $0.zmxSessionID == nil && $0.needsConfirmQuit }
+            }
+    }
+
     func terminate() -> NSApplication.TerminateReply {
         let controllersNeedConfirmation = NSApplication.shared.windows
             .compactMap { $0.windowController as? BaseTerminalController }
-            .filter { !$0.windowCanBeClosedWithoutConfirmation() }
+            .filter { controller in
+                if ghostty.config.zmxPersistence {
+                    return controller.surfaceTree.contains { $0.zmxSessionID == nil && $0.needsConfirmQuit }
+                }
+                return !controller.windowCanBeClosedWithoutConfirmation()
+            }
 
         guard !controllersNeedConfirmation.isEmpty else {
+            isTerminatingApp = true
             return .terminateNow
         }
 
@@ -1425,8 +1465,10 @@ extension AppDelegate {
                 )
 
                 if [.OK, .alertFirstButtonReturn].contains(response) {
+                    self.isTerminatingApp = true
                     await NSApp.reply(toApplicationShouldTerminate: true)
                 } else {
+                    self.isTerminatingApp = false
                     await NSApp.reply(toApplicationShouldTerminate: false)
                 }
             }
@@ -1442,8 +1484,10 @@ extension AppDelegate {
                 reviewWindows(controllersNeedConfirmation)
                 return .terminateLater
             case .alertSecondButtonReturn:
+                isTerminatingApp = true
                 return .terminateNow
             default:
+                isTerminatingApp = false
                 return .terminateCancel
             }
         }
@@ -1463,11 +1507,13 @@ extension AppDelegate {
                     await controller.window?.close()
                     continue
                 } else {
+                    self.isTerminatingApp = false
                     await NSApp.reply(toApplicationShouldTerminate: false)
                     // Cancel the review
                     return
                 }
             }
+            self.isTerminatingApp = true
             await NSApp.reply(toApplicationShouldTerminate: true)
         }
     }

@@ -220,6 +220,34 @@ extension Ghostty {
             return String(cString: ptr)
         }
 
+        var zmxPersistence: Bool {
+            guard let config = self.config else { return false }
+            var v = false
+            let key = "zmx-persistence"
+            guard ghostty_config_get(config, &v, key, UInt(key.lengthOfBytes(using: .utf8))) else { return false }
+            return v
+        }
+
+        var zmxPath: String {
+            let fallback = "/opt/homebrew/bin/zmx"
+            guard let config = self.config else { return fallback }
+            var v: UnsafePointer<Int8>?
+            let key = "zmx-path"
+            guard ghostty_config_get(config, &v, key, UInt(key.lengthOfBytes(using: .utf8))) else { return fallback }
+            guard let ptr = v else { return fallback }
+            let path = String(cString: ptr)
+            return path.isEmpty ? fallback : path
+        }
+
+        /// Effective window-save-state policy. When `zmx-persistence` is enabled,
+        /// native window state restoration is forced on unless explicitly set to `never`.
+        var effectiveWindowSaveState: String {
+            if zmxPersistence && windowSaveState != "never" {
+                return "always"
+            }
+            return windowSaveState
+        }
+
         var windowPositionX: Int16? {
             guard let config = self.config else { return nil }
             var v: Int16 = 0

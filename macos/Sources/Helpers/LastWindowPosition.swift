@@ -5,6 +5,28 @@ class LastWindowPosition {
     static let shared = LastWindowPosition()
 
     private let positionKey = "NSWindowLastPosition"
+    private let contentSizeKey = "NSWindowLastContentSize"
+
+    func saveContentSize(_ size: NSSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        UserDefaults.ghostty.set([size.width, size.height], forKey: contentSizeKey)
+    }
+
+    func lastContentSize() -> NSSize? {
+        if let values = UserDefaults.ghostty.array(forKey: contentSizeKey) as? [Double],
+           values.count >= 2,
+           values[0] > 0,
+           values[1] > 0 {
+            return NSSize(width: values[0], height: values[1])
+        }
+        if let values = UserDefaults.ghostty.array(forKey: positionKey) as? [Double],
+           values.count >= 4,
+           values[2] > 0,
+           values[3] > 32 {
+            return NSSize(width: values[2], height: values[3] - 32)
+        }
+        return nil
+    }
 
     @discardableResult
     func save(_ window: NSWindow?) -> Bool {

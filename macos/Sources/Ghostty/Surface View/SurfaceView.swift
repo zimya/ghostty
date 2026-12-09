@@ -599,6 +599,10 @@ extension Ghostty {
         /// Context for surface creation
         var context: ghostty_surface_context_e = GHOSTTY_SURFACE_CONTEXT_WINDOW
 
+        /// Optional initial surface dimensions in physical pixels (0 = default)
+        var initialPixelWidth: UInt32?
+        var initialPixelHeight: UInt32?
+
         init() {}
 
         init(from config: ghostty_surface_config_s) {
@@ -621,6 +625,12 @@ extension Ghostty {
                 }
             }
             self.context = config.context
+            if config.initial_width > 0 {
+                self.initialPixelWidth = config.initial_width
+            }
+            if config.initial_height > 0 {
+                self.initialPixelHeight = config.initial_height
+            }
         }
 
         /// Provides a C-compatible ghostty configuration within a closure. The configuration
@@ -642,6 +652,10 @@ extension Ghostty {
 
             // Set context
             config.context = context
+
+            // Set optional initial dimensions
+            config.initial_width = initialPixelWidth ?? 0
+            config.initial_height = initialPixelHeight ?? 0
 
             // Use withCString to ensure strings remain valid for the duration of the closure
             return try workingDirectory.withCString { cWorkingDir in

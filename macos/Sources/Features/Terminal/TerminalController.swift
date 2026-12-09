@@ -583,7 +583,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     private func syncRestoration(_ config: Ghostty.Config) {
         guard isWindowLoaded, let window else { return }
         // Setting all three of these is required for restoration to work.
-        window.isRestorable = restorable && config.windowSaveState != "never"
+        window.isRestorable = restorable && config.effectiveWindowSaveState != "never"
         window.restorationClass = TerminalWindowRestoration.self
         window.identifier = .init(String(describing: TerminalWindowRestoration.self))
     }
@@ -752,6 +752,9 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         }
 
         selectTabBeforeClosing()
+        for surfaceView in surfaceTree {
+            surfaceView.killZmxSessionIfNeeded()
+        }
         window.close()
     }
 
@@ -877,6 +880,9 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
                 // This prevents unnecessary undos registered since AppKit may
                 // process them on later ticks so we can't just disable undo registration.
                 if let controller = window.windowController as? TerminalController {
+                    for surfaceView in controller.surfaceTree {
+                        surfaceView.killZmxSessionIfNeeded()
+                    }
                     controller.cancelPendingInitialPresentation()
                     controller.surfaceTree = .init()
                 }
@@ -884,6 +890,9 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
                 window.close()
             }
         } else {
+            for surfaceView in surfaceTree {
+                surfaceView.killZmxSessionIfNeeded()
+            }
             window.close()
         }
     }
@@ -1142,6 +1151,13 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         // SwiftUI focus chain.
         container.initialContentSize = focusedSurface?.initialSize
 
+        // Pre-apply saved content size before attaching contentView so SwiftUI
+        // never lays out the surface at the nib's placeholder 800x600 frame.
+        if defaultSize == nil,
+           let savedContentSize = LastWindowPosition.shared.lastContentSize() {
+            window.setContentSize(savedContentSize)
+        }
+
         window.contentView = container
 
         // If we have a default size, we want to apply it.
@@ -1302,6 +1318,9 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
 
         // Whenever we resize save our last position and size for the next start.
         LastWindowPosition.shared.save(window)
+        if let window, window.isVisible, let contentSize = window.contentView?.bounds.size {
+            LastWindowPosition.shared.saveContentSize(contentSize)
+        }
 
         if let window = self.window as? TerminalWindow {
             // Expand the title frame to new width.
@@ -1316,6 +1335,9 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         // restart. This differs from Terminal.app but matches iTerm2 behavior
         // and I think its sensible.
         LastWindowPosition.shared.save(window)
+        if let window, window.isVisible, let contentSize = window.contentView?.bounds.size {
+            LastWindowPosition.shared.saveContentSize(contentSize)
+        }
 
         // Remember our last main
         Self.lastMain = self
@@ -1324,6 +1346,10 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     // Called when the window will be encoded. We handle the data encoding here in the
     // window controller.
     func window(_ window: NSWindow, willEncodeRestorableState state: NSCoder) {
+        if case .leaf(let view) = surfaceTree.root,
+           let contentSize = window.contentView?.bounds.size {
+            view.syncContentSizeForRestoration(contentSize)
+        }
         let data = TerminalRestorableState(from: self)
         data.encode(with: state)
     }

@@ -996,12 +996,26 @@ extension Ghostty {
                 guard let surface = target.target.surface else { return }
                 guard let surfaceView = self.surfaceView(from: surface) else { return }
 
+                var splitConfig = SurfaceConfiguration(from: ghostty_surface_inherited_config(surface, GHOSTTY_SURFACE_CONTEXT_SPLIT))
+                switch direction {
+                case GHOSTTY_SPLIT_DIRECTION_LEFT, GHOSTTY_SPLIT_DIRECTION_RIGHT:
+                    if let width = splitConfig.initialPixelWidth, width > 1 {
+                        splitConfig.initialPixelWidth = width / 2
+                    }
+                case GHOSTTY_SPLIT_DIRECTION_UP, GHOSTTY_SPLIT_DIRECTION_DOWN:
+                    if let height = splitConfig.initialPixelHeight, height > 1 {
+                        splitConfig.initialPixelHeight = height / 2
+                    }
+                default:
+                    break
+                }
+
                 NotificationCenter.default.post(
                     name: Notification.ghosttyNewSplit,
                     object: surfaceView,
                     userInfo: [
                         "direction": direction,
-                        Notification.NewSurfaceConfigKey: SurfaceConfiguration(from: ghostty_surface_inherited_config(surface, GHOSTTY_SURFACE_CONTEXT_SPLIT)),
+                        Notification.NewSurfaceConfigKey: splitConfig,
                     ]
                 )
 
@@ -1951,7 +1965,10 @@ extension Ghostty {
                 guard let surface = target.target.surface else { return }
                 guard let surfaceView = self.surfaceView(from: surface) else { return }
                 guard let pwd = String(cString: v.pwd, encoding: .utf8) else { return }
-                surfaceView.pwd = pwd
+                if surfaceView.pwd != pwd {
+                    surfaceView.pwd = pwd
+                    surfaceView.invalidateRestorableState()
+                }
 
             default:
                 assertionFailure()

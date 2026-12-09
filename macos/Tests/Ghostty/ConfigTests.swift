@@ -66,6 +66,29 @@ struct ConfigTests {
         #expect(config.maximize == true)
     }
 
+    @Test func zmxPersistenceDefaultsToFalse() throws {
+        let config = try TemporaryConfig("")
+        #expect(config.zmxPersistence == false)
+        #expect(config.zmxPath == "/opt/homebrew/bin/zmx")
+        #expect(config.effectiveWindowSaveState == "default")
+    }
+
+    @Test func zmxPersistenceForcesWindowSaveStateUnlessNever() throws {
+        let config = try TemporaryConfig("""
+            zmx-persistence = true
+            zmx-path = /usr/local/bin/zmx
+            """)
+        #expect(config.zmxPersistence == true)
+        #expect(config.zmxPath == "/usr/local/bin/zmx")
+        #expect(config.effectiveWindowSaveState == "always")
+
+        let neverConfig = try TemporaryConfig("""
+            zmx-persistence = true
+            window-save-state = never
+            """)
+        #expect(neverConfig.effectiveWindowSaveState == "never")
+    }
+
     // MARK: - String / Optional String Properties
 
     @Test func titleDefaultsToNil() throws {

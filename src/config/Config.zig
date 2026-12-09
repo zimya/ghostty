@@ -2301,6 +2301,22 @@ keybind: Keybinds = .{},
 /// This is currently only supported on macOS. This has no effect on Linux.
 @"window-save-state": WindowSaveState = .default,
 
+/// Enable first-class session persistence backed by `zmx` and a detached
+/// background LaunchAgent host process on macOS.
+///
+/// When enabled, Ghostty manages terminal sessions via `zmx-host` so that
+/// quitting the GUI (`Cmd+Q`) leaves sessions and running processes alive
+/// in the background and relaunching restores windows, tabs, and splits
+/// immediately. Disabling this returns Ghostty to its standard behavior.
+///
+/// This is currently only supported on macOS.
+@"zmx-persistence": bool = false,
+
+/// Path to the `zmx` executable used when `zmx-persistence` is enabled.
+///
+/// This is currently only supported on macOS.
+@"zmx-path": [:0]const u8 = "/opt/homebrew/bin/zmx",
+
 /// Resize the window in discrete increments of the focused surface's cell size.
 /// If this is disabled, surfaces are resized in pixel increments. Currently
 /// only supported on macOS.

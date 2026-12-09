@@ -661,6 +661,10 @@ pub const Surface = struct {
 
         /// Context for the new surface
         context: apprt.surface.NewSurfaceContext = .window,
+
+        /// Optional initial framebuffer width/height in physical pixels (0 = default)
+        initial_width: u32 = 0,
+        initial_height: u32 = 0,
     };
 
     pub fn init(self: *Surface, app: *App, opts: Options) !void {
@@ -673,7 +677,10 @@ pub const Surface = struct {
                 .x = @floatCast(opts.scale_factor),
                 .y = @floatCast(opts.scale_factor),
             },
-            .size = .{ .width = 800, .height = 600 },
+            .size = .{
+                .width = if (opts.initial_width > 0) opts.initial_width else 800,
+                .height = if (opts.initial_height > 0) opts.initial_height else 600,
+            },
             .cursor_pos = .{ .x = -1, .y = -1 },
         };
 
@@ -706,7 +713,9 @@ pub const Surface = struct {
             const cmd = std.mem.sliceTo(c_command, 0);
             if (cmd.len > 0) {
                 config.command = .{ .shell = cmd };
-                config.@"wait-after-command" = true;
+                if (!config.@"zmx-persistence") {
+                    config.@"wait-after-command" = true;
+                }
             }
         }
 
@@ -1346,11 +1355,12 @@ pub const Surface = struct {
             .font_size = font_size,
             .working_directory = working_directory,
             .context = context,
+            .initial_width = self.size.width,
+            .initial_height = self.size.height,
         };
     }
 
     pub fn defaultTermioEnv(self: *const Surface) !std.process.Environ.Map {
-        _ = self;
         var env = try global.environMap();
         errdefer env.deinit();
 
@@ -1368,6 +1378,13 @@ pub const Surface = struct {
 
             // Remove this so that running `ghostty` within Ghostty works.
             _ = env.orderedRemove("GHOSTTY_MAC_LAUNCH_SOURCE");
+
+            // When zmx persistence is enabled, do not inherit an outer
+            // ZMX_SESSION from whichever shell launched Ghostty.
+            if (self.app.config.@"zmx-persistence") {
+                _ = env.orderedRemove("ZMX_SESSION");
+                _ = env.orderedRemove("ZMX_SESSION_PREFIX");
+            }
 
             // If we were launched from the desktop then we want to
             // remove the LANGUAGE env var so that we don't inherit
@@ -2144,6 +2161,52 @@ pub const CAPI = struct {
             .height_px = surface.core_surface.size.screen.height,
             .cell_width_px = surface.core_surface.size.cell.width,
             .cell_height_px = surface.core_surface.size.cell.height,
+        };
+    }
+
+    /// Return the number of OSC 133 prompt rows above the cursor when the
+    /// cursor is currently at a prompt on the primary screen.
+    export fn ghostty_surface_zmx_prompt_rows_above(surface: *Surface) u16 {
+        const core = &surface.core_surface;
+        core.renderer_state.mutex.lockUncancelable(global.io());
+        defer core.renderer_state.mutex.unlock(global.io());
+        const t = core.renderer_state.terminal;
+        if (!t.cursorIsAtPrompt()) return 0;
+        return t.screens.active.promptRowsAboveCursor();
+    }
+
+    /// Estimate the grid/pixel size for an uncreated surface given pixel dimensions.
+    export fn ghostty_app_estimate_surface_size(
+        app: *App,
+        width_px: u32,
+        height_px: u32,
+        scale_factor: f64,
+        font_size: f32,
+    ) SurfaceSize {
+        const size = CoreSurface.estimateSize(
+            app.core_app.alloc,
+            app.core_app,
+            &app.config,
+            width_px,
+            height_px,
+            scale_factor,
+            font_size,
+        ) catch return .{
+            .columns = 80,
+            .rows = 24,
+            .width_px = width_px,
+            .height_px = height_px,
+            .cell_width_px = 0,
+            .cell_height_px = 0,
+        };
+        const grid_size = size.grid();
+        return .{
+            .columns = grid_size.columns,
+            .rows = grid_size.rows,
+            .width_px = size.screen.width,
+            .height_px = size.screen.height,
+            .cell_width_px = size.cell.width,
+            .cell_height_px = size.cell.height,
         };
     }
 

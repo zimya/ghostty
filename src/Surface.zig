@@ -471,6 +471,79 @@ const DerivedConfig = struct {
     }
 };
 
+/// Build the renderer size struct from surface dimensions and padding policy.
+fn buildSurfaceSize(
+    derived_config: *const DerivedConfig,
+    cell: rendererpkg.CellSize,
+    width_px: u32,
+    height_px: u32,
+    x_dpi: f32,
+    y_dpi: f32,
+) rendererpkg.Size {
+    var size: rendererpkg.Size = .{
+        .screen = .{
+            .width = width_px,
+            .height = height_px,
+        },
+        .cell = cell,
+        .padding = .{},
+    };
+
+    const explicit: rendererpkg.Padding = derived_config.scaledPadding(
+        x_dpi,
+        y_dpi,
+    );
+    if (derived_config.window_padding_balance != .false) {
+        size.balancePadding(explicit, derived_config.window_padding_balance);
+    } else {
+        size.padding = explicit;
+    }
+
+    return size;
+}
+
+/// Estimate the terminal grid/pixel metrics for an uncreated surface using the
+/// exact font grid and padding calculation that `init` uses.
+pub fn estimateSize(
+    alloc: Allocator,
+    app: *App,
+    config_original: *const configpkg.Config,
+    width_px: u32,
+    height_px: u32,
+    scale_factor: f64,
+    font_size_override: f32,
+) !rendererpkg.Size {
+    var derived_config = try DerivedConfig.init(alloc, config_original);
+    defer derived_config.deinit();
+
+    const scale: f32 = if (scale_factor > 0) @floatCast(scale_factor) else 1;
+    const x_dpi = scale * font.face.default_dpi;
+    const y_dpi = scale * font.face.default_dpi;
+    const desired_points = if (font_size_override > 0)
+        font_size_override
+    else
+        config_original.@"font-size";
+
+    const font_grid_key, const font_grid = try app.font_grid_set.ref(
+        &derived_config.font,
+        .{
+            .points = desired_points,
+            .xdpi = @intFromFloat(@round(x_dpi)),
+            .ydpi = @intFromFloat(@round(y_dpi)),
+        },
+    );
+    defer app.font_grid_set.deref(font_grid_key);
+
+    return buildSurfaceSize(
+        &derived_config,
+        font_grid.cellSize(),
+        width_px,
+        height_px,
+        x_dpi,
+        y_dpi,
+    );
+}
+
 /// Create a new surface. This must be called from the main thread. The
 /// pointer to the memory for the surface must be provided and must be
 /// stable due to interfacing with various callbacks.
@@ -534,32 +607,15 @@ pub fn init(
     errdefer app.font_grid_set.deref(font_grid_key);
 
     // Build our size struct which has all the sizes we need.
-    const size: rendererpkg.Size = size: {
-        var size: rendererpkg.Size = .{
-            .screen = screen: {
-                const surface_size = try rt_surface.getSize();
-                break :screen .{
-                    .width = surface_size.width,
-                    .height = surface_size.height,
-                };
-            },
-
-            .cell = font_grid.cellSize(),
-            .padding = .{},
-        };
-
-        const explicit: rendererpkg.Padding = derived_config.scaledPadding(
-            x_dpi,
-            y_dpi,
-        );
-        if (derived_config.window_padding_balance != .false) {
-            size.balancePadding(explicit, derived_config.window_padding_balance);
-        } else {
-            size.padding = explicit;
-        }
-
-        break :size size;
-    };
+    const surface_size = try rt_surface.getSize();
+    const size = buildSurfaceSize(
+        &derived_config,
+        font_grid.cellSize(),
+        surface_size.width,
+        surface_size.height,
+        x_dpi,
+        y_dpi,
+    );
 
     // Initialize the render device if it hasn't been initialized already
     const render_device = app.device orelse device: {

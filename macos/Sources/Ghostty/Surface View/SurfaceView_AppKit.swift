@@ -223,13 +223,23 @@ extension Ghostty {
         private(set) var cachedScreenContents: CachedValue<String>
         private(set) var cachedVisibleContents: CachedValue<String>
 
+        /// Stable zmx session identifier when `zmx-persistence` is active for this surface.
+        private(set) var zmxSessionID: String?
+        private var zmxPath: String = "/opt/homebrew/bin/zmx"
+        private var zmxKilled: Bool = false
+        private var pendingZmxResize: (width: UInt32, height: UInt32)?
+        private var zmxResizeDebounceWorkItem: DispatchWorkItem?
+        private var lastZmxResizeTime: ContinuousClock.Instant?
+        private var didInitialZmxLayout: Bool = false
+        private var zmxFontSizeOverride: Float32 = 0
+
         /// Event monitor (see individual events for why)
         private var eventMonitor: Any?
 
         // We need to support being a first responder so that we can get input events
         override var acceptsFirstResponder: Bool { return true }
 
-        init(_ app: ghostty_app_t, baseConfig: SurfaceConfiguration? = nil, uuid: UUID? = nil) {
+        init(_ app: ghostty_app_t, baseConfig: SurfaceConfiguration? = nil, uuid: UUID? = nil, zmxSessionID explicitZmxSessionID: String? = nil) {
             self.markedText = NSMutableAttributedString()
 
             // Our initial config always is our application wide config.
@@ -245,10 +255,35 @@ extension Ghostty {
             self.cachedScreenContents = .init(duration: .milliseconds(500)) { "" }
             self.cachedVisibleContents = self.cachedScreenContents
 
-            // Initialize with some default frame size. The important thing is that this
-            // is non-zero so that our layer bounds are non-zero so that our renderer
-            // can do SOMETHING.
-            super.init(id: uuid, frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+            // Initialize with the expected content frame size (when zmx persistence is
+            // active or baseConfig provides dimensions) so backing-property callbacks
+            // before first SwiftUI layout never emit a spurious 800x600 resize.
+            let initialScaleFactor = Double(NSScreen.main?.backingScaleFactor ?? 2.0)
+            var surface_cfg = baseConfig ?? SurfaceConfiguration()
+            let hasExplicitCommand = !(surface_cfg.command?.isEmpty ?? true)
+            let isZmxManaged = !hasExplicitCommand &&
+                (NSApplication.shared.delegate as? AppDelegate)?.ghostty.config.zmxPersistence == true
+            if isZmxManaged && ((surface_cfg.initialPixelWidth ?? 0) == 0 || (surface_cfg.initialPixelHeight ?? 0) == 0) {
+                let maximize = (NSApplication.shared.delegate as? AppDelegate)?.ghostty.config.maximize ?? false
+                let contentPtSize = Self.defaultInitialContentSize(maximize: maximize)
+                surface_cfg.initialPixelWidth = UInt32(max(1, Int((Double(contentPtSize.width) * initialScaleFactor).rounded())))
+                surface_cfg.initialPixelHeight = UInt32(max(1, Int((Double(contentPtSize.height) * initialScaleFactor).rounded())))
+            }
+            let initialFramePtSize: NSSize = {
+                if let pw = surface_cfg.initialPixelWidth, pw > 0,
+                   let ph = surface_cfg.initialPixelHeight, ph > 0 {
+                    return NSSize(
+                        width: Double(pw) / initialScaleFactor,
+                        height: Double(ph) / initialScaleFactor
+                    )
+                }
+                return NSSize(width: 800, height: 600)
+            }()
+
+            super.init(id: uuid, frame: NSRect(origin: .zero, size: initialFramePtSize))
+            if surface_cfg.initialPixelWidth != nil, surface_cfg.initialPixelHeight != nil {
+                self.contentSize = initialFramePtSize
+            }
 
             // Our cache of screen data
             cachedScreenContents = .init(duration: .milliseconds(500)) { [weak self] in
@@ -366,6 +401,11 @@ extension Ghostty {
                 selector: #selector(windowDidChangeScreen),
                 name: NSWindow.didChangeScreenNotification,
                 object: nil)
+            center.addObserver(
+                self,
+                selector: #selector(windowDidEndLiveResize(_:)),
+                name: NSWindow.didEndLiveResizeNotification,
+                object: nil)
 
             // Listen for local events that we need to know of outside of
             // single surface handlers.
@@ -384,7 +424,36 @@ extension Ghostty {
             ) { [weak self] event in self?.localEventHandler(event) }
 
             // Setup our surface. This will also initialize all the terminal IO.
-            let surface_cfg = baseConfig ?? SurfaceConfiguration()
+            if isZmxManaged,
+               let appDelegate = NSApplication.shared.delegate as? AppDelegate {
+                let targetWidthPx = surface_cfg.initialPixelWidth ?? 1600
+                let targetHeightPx = surface_cfg.initialPixelHeight ?? 1200
+                let estimated = ghostty_app_estimate_surface_size(
+                    app,
+                    targetWidthPx,
+                    targetHeightPx,
+                    initialScaleFactor,
+                    surface_cfg.fontSize ?? 0
+                )
+
+                let configuredZmxPath = ZmxHostClient.resolvedZmxPath(appDelegate.ghostty.config.zmxPath)
+                let sessionID = explicitZmxSessionID ?? ZmxHostClient.sessionID(for: self.id)
+                let clientEnv = ZmxHostClient.clientEnvironment(additional: surface_cfg.environmentVariables)
+                if ZmxHostClient.shared.ensureSession(
+                    sessionID: sessionID,
+                    cwd: surface_cfg.workingDirectory,
+                    zmxPath: configuredZmxPath,
+                    columns: estimated.columns,
+                    rows: estimated.rows,
+                    environment: clientEnv
+                ) {
+                    self.zmxSessionID = sessionID
+                    self.zmxPath = configuredZmxPath
+                    self.zmxFontSizeOverride = surface_cfg.fontSize ?? 0
+                    surface_cfg.command = ZmxHostClient.attachCommand(zmxPath: configuredZmxPath, sessionID: sessionID)
+                    surface_cfg.environmentVariables["ZMX_NO_DETACH_KEY"] = "1"
+                }
+            }
             let surface = surface_cfg.withCValue(view: self) { surface_cfg_c in
                 ghostty_surface_new(app, &surface_cfg_c)
             }
@@ -435,6 +504,7 @@ extension Ghostty {
 
             // Cancel progress report timer
             progressReportTimer?.invalidate()
+            zmxResizeDebounceWorkItem?.cancel()
         }
 
         override func endSearch() {
@@ -485,13 +555,100 @@ extension Ghostty {
             // an animation (i.e. a fullscreen animation), the frame will not yet be updated.
             // The size represents our final size we're going for.
             let scaledSize = self.convertToBacking(size)
-            setSurfaceSize(width: UInt32(scaledSize.width), height: UInt32(scaledSize.height))
+            let width = UInt32(scaledSize.width)
+            let height = UInt32(scaledSize.height)
+
+            if zmxSessionID != nil {
+                scheduleZmxSurfaceSize(width: width, height: height)
+            } else {
+                setSurfaceSize(width: width, height: height)
+            }
+
             // Store this size so we can reuse it when backing properties change
-            contentSize = size
+            if contentSizeBacking != size {
+                contentSize = size
+                invalidateRestorableState()
+            }
+        }
+
+        private func scheduleZmxSurfaceSize(width: UInt32, height: UInt32) {
+            guard width > 0, height > 0 else { return }
+
+            pendingZmxResize = (width, height)
+
+            // Wait until the view is attached to a window and not actively in a
+            // live drag-resize; flush on windowDidEndLiveResize or after a short
+            // burst-coalescing delay.
+            guard let window, window.inLiveResize == false else {
+                zmxResizeDebounceWorkItem?.cancel()
+                zmxResizeDebounceWorkItem = nil
+                return
+            }
+
+            if !didInitialZmxLayout {
+                didInitialZmxLayout = true
+                lastZmxResizeTime = ContinuousClock.now
+                pendingZmxResize = nil
+                setSurfaceSize(width: width, height: height)
+                return
+            }
+
+            let now = ContinuousClock.now
+            if let last = lastZmxResizeTime, now - last < .milliseconds(120) {
+                zmxResizeDebounceWorkItem?.cancel()
+                let item = DispatchWorkItem { [weak self] in
+                    self?.flushPendingZmxResize()
+                }
+                zmxResizeDebounceWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120), execute: item)
+                return
+            }
+
+            flushPendingZmxResize()
+        }
+
+        private func flushPendingZmxResize() {
+            zmxResizeDebounceWorkItem?.cancel()
+            zmxResizeDebounceWorkItem = nil
+            guard let pending = pendingZmxResize else { return }
+            pendingZmxResize = nil
+            lastZmxResizeTime = ContinuousClock.now
+            setSurfaceSize(width: pending.width, height: pending.height)
+        }
+
+        @objc private func windowDidEndLiveResize(_ notification: Foundation.Notification) {
+            guard let notifWindow = notification.object as? NSWindow,
+                  notifWindow == self.window else { return }
+            flushPendingZmxResize()
         }
 
         private func setSurfaceSize(width: UInt32, height: UInt32) {
             guard let surface = self.surface else { return }
+
+            if let sessionID = zmxSessionID,
+               let prev = self.surfaceSize,
+               prev.columns > 0,
+               width < prev.width_px,
+               let app = (NSApplication.shared.delegate as? AppDelegate)?.ghostty.app {
+                let scale = Double(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+                let estimated = ghostty_app_estimate_surface_size(
+                    app,
+                    width,
+                    height,
+                    scale,
+                    zmxFontSizeOverride
+                )
+                if estimated.columns < prev.columns {
+                    let rowsAbove = Int(ghostty_surface_zmx_prompt_rows_above(surface))
+                    if rowsAbove > 0 {
+                        ZmxHostClient.shared.clearPromptRowsAboveCursor(
+                            sessionID: sessionID,
+                            rowsAbove: rowsAbove,
+                            zmxPath: zmxPath
+                        )
+                    }
+                }
+            }
 
             // Update our core surface
             ghostty_surface_set_size(surface, width, height)
@@ -915,7 +1072,11 @@ extension Ghostty {
 
             // When our scale factor changes, so does our fb size so we send that too
             let scaledSize = self.convertToBacking(contentSize)
-            setSurfaceSize(width: UInt32(scaledSize.width), height: UInt32(scaledSize.height))
+            if zmxSessionID != nil {
+                scheduleZmxSurfaceSize(width: UInt32(scaledSize.width), height: UInt32(scaledSize.height))
+            } else {
+                setSurfaceSize(width: UInt32(scaledSize.width), height: UInt32(scaledSize.height))
+            }
         }
 
         override func mouseDown(with event: NSEvent) {
@@ -1889,6 +2050,35 @@ extension Ghostty {
             }
         }
 
+        /// Update cached content size before window restoration encodes this surface
+        /// (ensures background tabs resized while unselected persist accurate dimensions).
+        func syncContentSizeForRestoration(_ size: CGSize) {
+            guard size.width > 0, size.height > 0 else { return }
+            contentSize = size
+        }
+
+        private static func defaultInitialContentSize(maximize: Bool) -> NSSize {
+            if maximize, let visible = NSScreen.main?.visibleFrame.size {
+                return NSSize(width: visible.width, height: max(200, visible.height - 32))
+            }
+            if let saved = LastWindowPosition.shared.lastContentSize() {
+                return saved
+            }
+            return NSSize(width: 800, height: 600)
+        }
+
+        /// Kill the backing `zmx` session when the user explicitly closes this
+        /// surface (pane/tab/window). No-op during app-wide termination (`Cmd+Q`).
+        func killZmxSessionIfNeeded() {
+            guard let sessionID = zmxSessionID, !zmxKilled else { return }
+            if let appDelegate = NSApplication.shared.delegate as? AppDelegate,
+               appDelegate.isTerminatingApp {
+                return
+            }
+            zmxKilled = true
+            ZmxHostClient.shared.killSessionAsync(sessionID: sessionID, zmxPath: zmxPath)
+        }
+
         // MARK: - Codable
 
         enum CodingKeys: String, CodingKey {
@@ -1896,6 +2086,9 @@ extension Ghostty {
             case uuid
             case title
             case isUserSetTitle
+            case zmxSessionID
+            case contentWidth
+            case contentHeight
         }
 
         required convenience init(from decoder: Decoder) throws {
@@ -1912,8 +2105,16 @@ extension Ghostty {
             config.workingDirectory = try container.decode(String?.self, forKey: .pwd)
             let savedTitle = try container.decodeIfPresent(String.self, forKey: .title)
             let isUserSetTitle = try container.decodeIfPresent(Bool.self, forKey: .isUserSetTitle) ?? false
+            let zmxSessionID = try container.decodeIfPresent(String.self, forKey: .zmxSessionID)
+            if let w = try container.decodeIfPresent(Double.self, forKey: .contentWidth),
+               let h = try container.decodeIfPresent(Double.self, forKey: .contentHeight),
+               w > 0, h > 0 {
+                let scale = Double(NSScreen.main?.backingScaleFactor ?? 2.0)
+                config.initialPixelWidth = UInt32(max(1, Int((w * scale).rounded())))
+                config.initialPixelHeight = UInt32(max(1, Int((h * scale).rounded())))
+            }
 
-            self.init(app, baseConfig: config, uuid: uuid)
+            self.init(app, baseConfig: config, uuid: uuid, zmxSessionID: zmxSessionID)
 
             // Restore the saved title after initialization
             if let title = savedTitle {
@@ -1931,6 +2132,11 @@ extension Ghostty {
             try container.encode(id.uuidString, forKey: .uuid)
             try container.encode(title, forKey: .title)
             try container.encode(titleFromTerminal != nil, forKey: .isUserSetTitle)
+            try container.encodeIfPresent(zmxSessionID, forKey: .zmxSessionID)
+            if contentSize.width > 0, contentSize.height > 0 {
+                try container.encodeIfPresent(Double(contentSize.width), forKey: .contentWidth)
+                try container.encodeIfPresent(Double(contentSize.height), forKey: .contentHeight)
+            }
         }
     }
 }

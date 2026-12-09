@@ -32,6 +32,11 @@ fn getValue(ptr_raw: *anyopaque, value: anytype) bool {
             ptr.* = if (value) |slice| @ptrCast(slice.ptr) else null;
         },
 
+        [:0]const u8 => {
+            const ptr: *[*:0]const u8 = @ptrCast(@alignCast(ptr_raw));
+            ptr.* = @ptrCast(value.ptr);
+        },
+
         bool => {
             const ptr: *bool = @ptrCast(@alignCast(ptr_raw));
             ptr.* = value;
@@ -237,4 +242,20 @@ test "c_get: split-preserve-zoom" {
     c.@"split-preserve-zoom".navigation = true;
     try testing.expect(get(&c, .@"split-preserve-zoom", @ptrCast(&bits)));
     try testing.expectEqual(@as(c_uint, 1), bits);
+}
+
+test "c_get: zmx-persistence and zmx-path" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var c = try Config.default(alloc);
+    defer c.deinit();
+
+    var enabled: bool = true;
+    try testing.expect(get(&c, .@"zmx-persistence", @ptrCast(&enabled)));
+    try testing.expect(!enabled);
+
+    var path_ptr: [*:0]const u8 = undefined;
+    try testing.expect(get(&c, .@"zmx-path", @ptrCast(&path_ptr)));
+    try testing.expectEqualStrings("/opt/homebrew/bin/zmx", std.mem.span(path_ptr));
 }
