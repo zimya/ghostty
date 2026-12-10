@@ -97,6 +97,8 @@ final class ZmxHostClient {
     }
 
     /// Build the LaunchAgent property list dictionary for `ghostty-zmx-host`.
+    /// Uses `Interactive` so `zmx` daemons and terminal child processes (shells,
+    /// builds, ML/compute workloads) are not throttled or pinned to efficiency cores.
     static func launchAgentPlist(
         executablePath: String,
         socketPath: String,
@@ -107,10 +109,21 @@ final class ZmxHostClient {
             "ProgramArguments": [executablePath, "--socket", socketPath],
             "KeepAlive": true,
             "RunAtLoad": true,
-            "ProcessType": "Background",
+            "ProcessType": "Interactive",
             "StandardOutPath": logPath,
             "StandardErrorPath": logPath,
         ]
+    }
+
+    /// Return whether the on-disk LaunchAgent plist differs from `expected`.
+    static func launchAgentPlistNeedsUpdate(
+        at url: URL,
+        expected: [String: Any]
+    ) -> Bool {
+        guard let existing = NSDictionary(contentsOf: url) else {
+            return true
+        }
+        return !existing.isEqual(to: expected)
     }
 
     /// Build a clean client environment to pass to `zmx-host` when creating new sessions.
@@ -200,18 +213,28 @@ final class ZmxHostClient {
     @discardableResult
     func ensureHostRunning() -> Bool {
         if let pingResp = ping(), pingResp.ok {
-            // Replace an idle host if its version, path, or staged binary is out of date.
+            // Replace an idle host if its version, path, staged binary, or plist is out of date.
             let bundleExe = hostExecutablePath
             let binaryChanged = FileManager.default.isExecutableFile(atPath: bundleExe) &&
                 (!FileManager.default.fileExists(atPath: stagedHostURL.path) ||
                  !FileManager.default.contentsEqual(atPath: bundleExe, andPath: stagedHostURL.path))
+            let expectedPlist = Self.launchAgentPlist(
+                executablePath: stagedHostURL.path,
+                socketPath: socketURL.path,
+                logPath: logURL.path
+            )
+            let plistChanged = Self.launchAgentPlistNeedsUpdate(
+                at: plistURL,
+                expected: expectedPlist
+            )
             let needsRestart = pingResp.version != 3 ||
                 pingResp.executable != stagedHostURL.path ||
-                binaryChanged
+                binaryChanged ||
+                plistChanged
             if needsRestart,
                let statusResp = status(),
                statusResp.sessions?.isEmpty == true {
-                Self.logger.info("restarting idle zmx-host to refresh binary or protocol")
+                Self.logger.info("restarting idle zmx-host to refresh binary, plist, or protocol")
                 return bootstrapHost(replaceExisting: true)
             }
             return true
@@ -342,6 +365,7 @@ final class ZmxHostClient {
             return false
         }
 
+        let plistChanged: Bool
         do {
             try FileManager.default.createDirectory(
                 at: zmxDirectory,
@@ -354,6 +378,7 @@ final class ZmxHostClient {
                 socketPath: socketURL.path,
                 logPath: logURL.path
             )
+            plistChanged = Self.launchAgentPlistNeedsUpdate(at: plistURL, expected: plist)
             let plistData = try PropertyListSerialization.data(
                 fromPropertyList: plist,
                 format: .xml,
@@ -369,7 +394,7 @@ final class ZmxHostClient {
         let domain = "gui/\(uid)"
         let service = "\(domain)/\(Self.launchAgentLabel)"
 
-        if replaceExisting {
+        if replaceExisting || plistChanged {
             _ = runLaunchctl(["bootout", service])
             let unloadDeadline = Date().addingTimeInterval(1.5)
             while Date() < unloadDeadline, runLaunchctl(["print", service]) == 0 {
@@ -378,7 +403,7 @@ final class ZmxHostClient {
         }
 
         let isLoaded = runLaunchctl(["print", service]) == 0
-        if isLoaded && !replaceExisting {
+        if isLoaded && !replaceExisting && !plistChanged {
             let kickStatus = runLaunchctl(["kickstart", "-k", service])
             if kickStatus != 0 {
                 _ = runLaunchctl(["bootout", service])

@@ -33,7 +33,41 @@ struct ZmxHostClientTests {
         ])
         #expect(plist["KeepAlive"] as? Bool == true)
         #expect(plist["RunAtLoad"] as? Bool == true)
-        #expect(plist["ProcessType"] as? String == "Background")
+        #expect(plist["ProcessType"] as? String == "Interactive")
+    }
+
+    @Test func launchAgentPlistNeedsUpdateDetectsChange() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zmx-plist-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let plistURL = dir.appendingPathComponent("test.plist")
+        let expected = ZmxHostClient.launchAgentPlist(
+            executablePath: "/tmp/ghostty-zmx-host",
+            socketPath: "/tmp/zmx-host.sock",
+            logPath: "/tmp/zmx-host.log"
+        )
+
+        #expect(ZmxHostClient.launchAgentPlistNeedsUpdate(at: plistURL, expected: expected))
+
+        let data = try PropertyListSerialization.data(
+            fromPropertyList: expected,
+            format: .xml,
+            options: 0
+        )
+        try data.write(to: plistURL, options: .atomic)
+        #expect(!ZmxHostClient.launchAgentPlistNeedsUpdate(at: plistURL, expected: expected))
+
+        var stale = expected
+        stale["ProcessType"] = "Background"
+        let staleData = try PropertyListSerialization.data(
+            fromPropertyList: stale,
+            format: .xml,
+            options: 0
+        )
+        try staleData.write(to: plistURL, options: .atomic)
+        #expect(ZmxHostClient.launchAgentPlistNeedsUpdate(at: plistURL, expected: expected))
     }
 
     @Test func clientEnvironmentSetsGhosttyDefaults() {
